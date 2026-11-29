@@ -1,6 +1,12 @@
 #pragma once
 
+#include "ll/api/io/Logger.h"
 #include "ll/api/mod/NativeMod.h"
+
+#include "oreui_guard/Config.h"
+
+#include <filesystem>
+#include <optional>
 
 namespace oreui_guard {
 
@@ -13,6 +19,11 @@ public:
 
     [[nodiscard]] ll::mod::NativeMod& getSelf() const { return mSelf; }
 
+    [[nodiscard]] std::filesystem::path getConfigPath() const;
+
+    [[nodiscard]] Config&       config() { return *mConfig; }
+    [[nodiscard]] Config const& config() const { return *mConfig; }
+
     /// @return True if the mod is loaded successfully.
     bool load();
 
@@ -22,12 +33,20 @@ public:
     /// @return True if the mod is disabled successfully.
     bool disable();
 
-    // TODO: Implement this method if you need to unload the mod.
-    // /// @return True if the mod is unloaded successfully.
-    // bool unload();
+    /// @return True if the mod is unloaded successfully.
+    bool unload();
 
 private:
-    ll::mod::NativeMod& mSelf;
+    bool loadConfig();
+
+    bool saveConfig();
+
+    ll::mod::NativeMod&   mSelf;
+    std::optional<Config> mConfig;
 };
+
+Config& getConfig();
+
+ll::io::Logger& getLogger();
 
 } // namespace oreui_guard
