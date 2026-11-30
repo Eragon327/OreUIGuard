@@ -10,19 +10,16 @@
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/deps/core/file/Path.h"
+#include "mc/deps/core/file/PathView.h"
 #include "mc/deps/core/resource/ResourcePackStackType.h"
+#include "mc/resources/Pack.h"
 #include "mc/resources/PackInstance.h"
 #include "mc/resources/ResourcePack.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/resources/ResourcePackStack.h"
-
-#include "mc/deps/core/resource/PackIdVersion.h"
-#include "mc/deps/core/resource/ResourceLocation.h"
-#include "mc/platform/UUID.h"
-#include "mc/resources/Pack.h"
 #include "mc/scripting/modules/PackManifest.h"
 
-#include <atomic>
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -33,11 +30,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::atomic_bool gPurging{false};
-
+// A pack that ships hbui/ is mounted over the game's own Ore UI files, so it is exactly the
+// resource-pack RCE. Both markers are needed for the pack to be mounted there.
 bool hasOreUiOverride(ResourcePack& pack, int subpackIndex) {
-    return pack.hasResource(Core::Path{"content.zipe"}, subpackIndex)
-        && pack.hasResource(Core::Path{"hbui/index.html"}, subpackIndex);
+    return pack.hasResource(Core::PathView{"content.zipe"}, subpackIndex)
+        && pack.hasResource(Core::PathView{"hbui/index.html"}, subpackIndex);
 }
 
 std::string describe(PackInstance const& instance) {
@@ -50,7 +47,9 @@ std::string describe(PackInstance const& instance) {
             name = manifest->mName;
         }
         uuid = manifest->mIdentity->mId->asString();
-        path = manifest->mLocation->mPath->value;
+        if (auto const& packPath = manifest->mLocation->mPath->value; !packPath.empty()) {
+            path = packPath;
+        }
     }
     if (name.empty()) {
         name = "<unnamed>";
@@ -58,29 +57,53 @@ std::string describe(PackInstance const& instance) {
     return fmt::format("{} (uuid {}, path \"{}\")", name, uuid, path);
 }
 
-size_t purge(ResourcePackManager& manager) {
-    if (gPurging.exchange(true)) {
+// Removes every pack that overrides Ore UI from the given stack.
+//
+// PackInstance/PackReport expose no usable MCAPI copy or move assignment any more, so elements
+// cannot be shifted inside the vector. Instead the stack is truncated from the first offending
+// pack on: the vanilla packs before it stay applied, the malicious pack and everything stacked on
+// top of it are dropped before the stack is handed to the game.
+size_t strip(std::unique_ptr<ResourcePackStack>& stack) {
+    if (!stack) {
         return 0;
     }
-    size_t removed = 0;
-    manager.removeIf([&removed](PackInstance const& instance) {
-        auto& pack  = *instance.mPack.get();
-        int   index = instance.mSubpackIndex;
-        if (!hasOreUiOverride(pack, index)) {
-            return false;
+    auto&  packs    = stack->mStack.get();
+    size_t firstBad = packs.size();
+    for (size_t i = 0; i < packs.size(); ++i) {
+        auto& instance = packs[i];
+        if (hasOreUiOverride(*instance.mPack.get(), instance.mSubpackIndex)) {
+            firstBad = i;
+            getLogger().warn("Blocked resource pack that overrides Ore UI: {}", describe(instance));
+            break;
         }
-        ++removed;
-        getLogger().warn("Removed resource pack that overrides Ore UI: {}", describe(instance));
-        return true;
-    });
-    gPurging = false;
+    }
+    if (firstBad == packs.size()) {
+        return 0;
+    }
+
+    size_t dropped = packs.size() - firstBad;
+    if (dropped > 1) {
+        getLogger().warn("Dropping {} pack(s) stacked above the blocked one", dropped - 1);
+    }
+    while (packs.size() > firstBad) {
+        packs.pop_back();
+    }
+    return dropped;
+}
+
+size_t stripAll(ResourcePackManager& manager) {
+    size_t removed  = 0;
+    removed        += strip(manager.mLevelStack);
+    removed        += strip(manager.mGlobalStack);
+    removed        += strip(manager.mTreatmentStack);
+    removed        += strip(manager.mBaseGameStack);
     return removed;
 }
 
 void quarantine(fs::path const& dir) {
     std::error_code ec;
-    fs::path        target = dir;
-    target += u8".quarantined";
+    fs::path        target  = dir;
+    target                 += u8".quarantined";
     fs::rename(dir, target, ec);
     if (ec) {
         getLogger().error("Failed to quarantine \"{}\": {}", dir.string(), ec.message());
@@ -91,6 +114,8 @@ void quarantine(fs::path const& dir) {
 
 } // namespace
 
+// LeviLamina no longer exports ResourcePackManager::removeIf, so the packs are stripped from the
+// incoming stack instead of from the already-applied one: the malicious hbui/ never gets mounted.
 LL_TYPE_INSTANCE_HOOK(
     ResourcePackManagerSetStackHook,
     HookPriority::Normal,
@@ -98,14 +123,13 @@ LL_TYPE_INSTANCE_HOOK(
     &ResourcePackManager::setStack,
     bool,
     std::unique_ptr<ResourcePackStack> stack,
-    ResourcePackStackType             stackType
+    ResourcePackStackType              stackType
 ) {
-    bool        result = origin(std::move(stack), stackType);
-    auto const& cfg    = getConfig().packGuard;
+    auto const& cfg = getConfig().packGuard;
     if (cfg.enabled && cfg.removeAtRuntime) {
-        purge(*this);
+        strip(stack);
     }
-    return result;
+    return origin(std::move(stack), stackType);
 }
 
 bool gHooked = false;
@@ -134,7 +158,10 @@ void purgeNow() {
         return;
     }
     if (auto client = ll::service::getClientInstance()) {
-        purge(client->getResourcePackManager());
+        auto removed = stripAll(client->getResourcePackManager());
+        if (removed != 0) {
+            getLogger().warn("Removed {} suspicious pack(s) after joining a level", removed);
+        }
     }
 }
 

@@ -18,9 +18,9 @@ LeviLamina 客户端插件，用于缓解基岩版资源包 / Ore UI 的远程�
 
 | 层面 | 做法 |
 | --- | --- |
-| URI 执行链 | Hook `OreUI::EditorFacet::navigateUri`，只放行白名单协议（默认 `http`、`https`），`file:`、`ms-*`、`mailto:`、`shell:`、盘符路径等一律拦截并写日志 |
-| 运行时资源包 | Hook `ResourcePackManager::setStack`，在资源包栈生效后扫描所有包，同时含 `content.zipe` 与 `hbui/index.html` 的包直接移除 |
-| 进入世界 | 监听 `ClientJoinLevelEvent`，进服后立即再清理一次（服务器下发包的主要入口） |
+| URI 执行链 | Hook `AppPlatform::launchUri`（虚拟函数，通过对象 vtable 取址，不依赖导出符号），只放行白名单协议（默认 `http`、`https`），`file:`、`ms-*`、`mailto:`、`shell:`、盘符路径等一律拦截并写日志。所有 Ore UI facet（含 `vanilla.editor`）最终都走这个出口 |
+| 运行时资源包 | Hook `ResourcePackManager::setStack`，在资源包栈交给游戏之前检查，发现同时含 `content.zipe` 与 `hbui/index.html` 的包时，从该包起截断整个栈（后面的包一并丢弃，日志会写明） |
+| 进入世界 | 监听 `ClientJoinLevelEvent`，进服后对已生效的四个栈再清理一次（服务器下发包的主要入口） |
 | 磁盘残留 | 启动时后台扫描游戏目录下的 `resource_packs`、`development_resource_packs`，以及用户数据目录 `Minecraft Bedrock`（含服务器下发包缓存 `minecraftpe/packcache`、`premium_cache`、`com.mojang` 与存档内的包；同时检查 `%APPDATA%/Minecraft Bedrock`），报告可疑包；可选自动隔离（重命名为 `*.quarantined`） |
 
 ## 配置
@@ -63,7 +63,9 @@ xmake
 
 产物在 `bin/OreUIGuard/`，把整个文件夹放进客户端的 `mods/` 即可。
 
-依赖 `levilamina 26.51.7`（client 构建）。
+依赖 `levilamina 26.60`（client 构建）。26.60 不再导出 `OreUI::EditorFacet::navigateUri`、
+`ResourcePackManager::removeIf` 和 `PackInstance`/`PackReport` 的拷贝、移动赋值，上面的两个
+Hook 已改成不依赖这些符号的写法，详见 `docs/mcapi-request-26.60.md`。
 
 ## 测试
 
@@ -81,6 +83,10 @@ clang++ -std=c++20 -O1 -Isrc test/GuardLogicTest.cpp -o build/guard_test.exe
 
 - Hook 走 LeviLamina 的符号解析，若客户端版本与 `levilamina` 包不匹配导致符号缺失，
   插件只会在日志里报错并以“未启用”状态继续运行，不会崩溃。
+- 26.60 起 `ResourcePackManager::removeIf` 不再可用，拦截方式改为“从第一个可疑包起截断栈”：
+  普通资源包只是不让它挂 `hbui`，而被恶意包压在后面的其它包也会一起失效（有日志）。
+- URI 拦截挂在 `AppPlatform::launchUri` 上，游戏自身若用非 `http`/`https` 协议拉起系统程序
+  （例如以后新增的 `ms-*` 跳转），需要自行加进 `uriGuard.allowedSchemes`。
 - 资源包栈扫描依赖 `content.zipe` + `hbui/index.html` 两个特征；只改其他 Ore UI 资源
   （换皮、假登录页）的包不会被拦截，那类问题只能靠升级版本解决。
 - 磁盘扫描不认识压缩包（`.mcpack` / `.mcaddon`）；可疑压缩包需要手动解压检查。
