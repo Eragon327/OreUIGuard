@@ -8,7 +8,8 @@
     "description": "Description of OreUIGuard",
     "tags": [
       "platform:levilamina",
-      "type:mod"
+      "type:mod",
+      "utility"
     ]
   },
   "variants": [
